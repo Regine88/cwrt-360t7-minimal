@@ -32,12 +32,15 @@ start() {
 		return 1
 	fi
 
-	val="$(cat "$HOOK_NODE" 2>/dev/null | tr -dc '0-9')"
-	if [ "$val" != "0" ]; then
-		logger -t cwrt-hnat-off -p daemon.err "ERROR: $HOOK_NODE readback expected 0, got '${val}'"
-		return 1
-	fi
-
-	logger -t cwrt-hnat-off -p daemon.notice "MTK HWNAT hook disabled and verified (hook_toggle=0)."
-	return 0
+	val="$(cat "$HOOK_NODE" 2>/dev/null | tr -d '\r\n\t ')"
+	case "$val" in
+		0|disabled)
+			logger -t cwrt-hnat-off -p daemon.notice "MTK HWNAT hook disabled and verified (hook_toggle=${val})."
+			return 0
+			;;
+		*)
+			logger -t cwrt-hnat-off -p daemon.err "ERROR: $HOOK_NODE readback expected 0 or disabled, got '${val}'"
+			return 1
+			;;
+	esac
 }
