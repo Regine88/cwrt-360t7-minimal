@@ -42,6 +42,7 @@ REQUIRED=(
   "CONFIG_PACKAGE_wpad-openssl=y"
   "CONFIG_PACKAGE_kmod-conninfra=y"
   "CONFIG_MTK_CONNINFRA_APSOC_MT7981=y"
+  "CONFIG_PACKAGE_kmod-ipt-nat=y"
   "CONFIG_PACKAGE_kmod-mediatek_hnat=y"
   "CONFIG_PACKAGE_kmod-warp=y"
   "CONFIG_WARP_VERSION=2"
