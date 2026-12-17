@@ -1,5 +1,13 @@
 openwrt/
 release-stage/
+.config
+.config.old
 *.bin
 *.tar.gz
+*.key
+*.pem
+*.pub
+*backup*
+.env
+.env.*
 .DS_Store

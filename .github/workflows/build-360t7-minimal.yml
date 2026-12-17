@@ -4,23 +4,24 @@ on:
   workflow_dispatch:
     inputs:
       lan_ip:
-        description: "Default LAN IPv4 address"
+        description: "Default LAN IPv4 address (private RFC1918, non-192.168.1.x)"
         required: false
         default: "192.168.10.1"
         type: string
       upstream_ref:
-        description: "padavanonly/immortalwrt-mt798x-6.6 branch or commit SHA"
+        description: "padavanonly/immortalwrt-mt798x-6.6 branch or full 40-char commit SHA"
         required: false
         default: "openwrt-24.10-6.6"
         type: string
       create_release:
-        description: "Also publish artifacts to a GitHub Release (requires Actions write permission)"
+        description: "Also publish verified artifacts to a GitHub Release in an isolated release job"
         required: false
         default: false
         type: boolean
 
+# Least-privilege default: build job never receives repository write permissions.
 permissions:
-  contents: write
+  contents: read
 
 env:
   REPO_URL: https://github.com/padavanonly/immortalwrt-mt798x-6.6.git
@@ -30,73 +31,132 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 180
+    permissions:
+      contents: read
+    outputs:
+      artifact_name: ${{ steps.meta.outputs.artifact_name }}
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      build_date: ${{ steps.meta.outputs.build_date }}
 
     steps:
-      - name: Checkout build repository
+      - name: Checkout build repository (no persisted credentials)
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
-      - name: Prepare runner disk space and install OpenWrt 24.10 dependencies
+      - name: Prepare runner disk space, verify resources, and install OpenWrt 24.10 deps
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
+          echo "Runner image: ${ImageOS:-unknown} ${ImageVersion:-unknown}"
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
           sudo docker image prune --all --force || true
           sudo -E apt-get -qq update
           sudo -E apt-get -qq install -y \
             ack antlr3 asciidoc autoconf automake autopoint binutils bison \
             build-essential bzip2 ccache clang cmake cpio curl device-tree-compiler \
-            ecj fastjar file flex gawk gettext git gperf haveged help2man intltool \
-            libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev \
-            libncurses-dev libpython3-dev libreadline-dev libssl-dev libtool \
-            libyaml-dev lld llvm mkisofs ninja-build patch pkg-config python3 \
-            python3-dev python3-pip python3-ply python3-pyelftools python3-setuptools \
-            re2c rsync scons squashfs-tools subversion swig texinfo time unzip \
+            ecj fastjar file flex gawk genisoimage gettext git gperf haveged help2man \
+            intltool libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev \
+            libmpfr-dev libncurses-dev libpython3-dev libreadline-dev libssl-dev \
+            libtool libyaml-dev lld llvm ninja-build patch pkg-config python3 \
+            python3-dev python3-ply python3-pyelftools python3-setuptools re2c rsync \
+            scons squashfs-tools subversion swig texinfo time u-boot-tools unzip \
             wget xsltproc xxd xz-utils zlib1g-dev zstd
-          sudo -E apt-get -qq autoremove --purge
           sudo -E apt-get -qq clean
-          sudo timedatectl set-timezone "$TZ"
           sudo mkdir -p /workdir
           sudo chown "$USER:$GROUPS" /workdir
           df -hT /workdir
+          df -i /workdir
+          free -h
+          AVAIL_KB="$(df -Pk /workdir | awk 'NR==2 {print $4}')"
+          if [ "$AVAIL_KB" -lt 20971520 ]; then
+            echo "FATAL: less than 20 GiB free in /workdir (${AVAIL_KB} KiB)" >&2
+            exit 1
+          fi
 
-      - name: Clone upstream source (padavanonly/immortalwrt-mt798x-6.6)
+      - name: Clone upstream source (strict 40-char SHA or branch)
         working-directory: /workdir
         env:
           UPSTREAM_REF: ${{ inputs.upstream_ref || 'openwrt-24.10-6.6' }}
         run: |
-          if [[ "$UPSTREAM_REF" =~ ^[0-9a-f]{7,40}$ ]]; then
+          if [[ "$UPSTREAM_REF" =~ ^[0-9a-f]{40}$ ]]; then
             git init openwrt
             cd openwrt
             git remote add origin "$REPO_URL"
             git fetch --depth 1 origin "$UPSTREAM_REF"
             git checkout FETCH_HEAD
-          else
+            ACTUAL_SHA="$(git rev-parse HEAD)"
+            if [ "$ACTUAL_SHA" != "$UPSTREAM_REF" ]; then
+              echo "FATAL: HEAD ($ACTUAL_SHA) != requested SHA ($UPSTREAM_REF)" >&2
+              exit 1
+            fi
+          elif [[ "$UPSTREAM_REF" =~ ^[A-Za-z0-9._/-]+$ ]] && [[ "$UPSTREAM_REF" != *".."* ]]; then
             git clone --depth 1 --branch "$UPSTREAM_REF" "$REPO_URL" openwrt
+          else
+            echo "FATAL: invalid upstream_ref '$UPSTREAM_REF' (use branch name or full 40-char SHA)" >&2
+            exit 1
           fi
           ln -sfn /workdir/openwrt "$GITHUB_WORKSPACE/openwrt"
           git -C /workdir/openwrt log -1 --oneline
 
-      - name: Update and install official feeds (no third-party proxy/golang feeds)
+      - name: Validate feeds allowlist, then update and install feeds
         working-directory: /workdir/openwrt
         run: |
-          cat feeds.conf.default
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          allowed_prefixes = (
+              "https://github.com/immortalwrt/",
+              "https://github.com/openwrt/",
+          )
+          lines = [
+              ln.strip()
+              for ln in Path("feeds.conf.default").read_text().splitlines()
+              if ln.strip() and not ln.strip().startswith("#")
+          ]
+          if not lines:
+              raise SystemExit("FATAL: feeds.conf.default is empty")
+          for ln in lines:
+              parts = ln.split()
+              if len(parts) < 3 or parts[0] != "src-git":
+                  raise SystemExit(f"FATAL: unexpected feed entry: {ln}")
+              url = parts[2]
+              if not url.startswith(allowed_prefixes):
+                  raise SystemExit(f"FATAL: unapproved feed URL: {ln}")
+              print("Allowed feed:", ln)
+          PY
           ./scripts/feeds update -a
           ./scripts/feeds install -a
 
-      - name: Apply CWRT customization and seed config
+      - name: Apply CWRT customization, verify host prereqs, and expand .config
+        id: meta
         working-directory: /workdir/openwrt
         env:
           LAN_IP: ${{ inputs.lan_ip || '192.168.10.1' }}
         run: |
-          BUILD_DATE="$(TZ='Asia/Shanghai' date +'%Y%m%d')"
-          echo "BUILD_DATE=$BUILD_DATE" >> "$GITHUB_ENV"
+          export BUILD_DATE="$(TZ='Asia/Shanghai' date +'%Y%m%d')"
+          SHORT_SHA="${GITHUB_SHA::7}"
+          ARTIFACT_NAME="cwrt-360t7-minimal-${BUILD_DATE}-r${GITHUB_RUN_NUMBER}-a${GITHUB_RUN_ATTEMPT}-${SHORT_SHA}"
+          RELEASE_TAG="cwrt-360t7-${BUILD_DATE}-r${GITHUB_RUN_NUMBER}-a${GITHUB_RUN_ATTEMPT}-${SHORT_SHA}"
+          {
+            echo "build_date=${BUILD_DATE}"
+            echo "artifact_name=${ARTIFACT_NAME}"
+            echo "release_tag=${RELEASE_TAG}"
+          } >> "$GITHUB_OUTPUT"
+
           bash "$GITHUB_WORKSPACE/scripts/customize.sh"
+
+          echo "=== Audit git diff of applied customizations ==="
+          git diff --check
+          git diff -- target/linux/mediatek package/base-files package/mtk include/image.mk
 
           rm -rf files
           cp -a "$GITHUB_WORKSPACE/files" ./files
           chmod 755 files/etc/init.d/cwrt-hnat-off files/etc/uci-defaults/99-cwrt-defaults
 
           cp "$GITHUB_WORKSPACE/config/360t7-minimal.config" .config
+          make prereq
           make defconfig
 
       - name: Pre-compile .config verification gate
@@ -104,70 +164,104 @@ jobs:
         run: |
           bash "$GITHUB_WORKSPACE/scripts/verify-config.sh" .config
 
-      - name: Download source tarballs
+      - name: Download source tarballs (OpenWrt hash-verified, bounded retry)
         working-directory: /workdir/openwrt
         run: |
-          make download -j8
-          find dl -size -1024c -exec ls -l {} \;
-          find dl -size -1024c -exec rm -f {} \;
+          make download -j8 || make download -j4 || make download -j1 V=s
 
       - name: Compile minimal 360T7 firmware
         working-directory: /workdir/openwrt
         run: |
           echo "Building with $(nproc) threads..."
-          make -j"$(nproc)" || make -j1 V=s
+          if ! make -j"$(nproc)" 2>&1 | tee /tmp/build-parallel.log; then
+            echo "Parallel build failed (tail of /tmp/build-parallel.log below); retrying single-threaded with V=s..."
+            tail -n 80 /tmp/build-parallel.log || true
+            make -j1 V=s
+          fi
 
-      - name: Verify compiled artifact, DTB, manifest, and generate SHA256SUMS
+      - name: Verify compiled artifact, DTB, rootfs, manifest, and stage with SHA256SUMS
         working-directory: /workdir/openwrt
         run: |
+          shopt -s nullglob
           OUT_DIR="$PWD/bin/targets/mediatek/filogic"
-          rm -rf "$OUT_DIR/packages"
           bash "$GITHUB_WORKSPACE/scripts/verify-artifact.sh" "$OUT_DIR"
+
+          IMAGES=( "$OUT_DIR"/*-qihoo_360t7-squashfs-sysupgrade.bin )
+          MANIFESTS=( "$OUT_DIR"/*-qihoo_360t7.manifest )
+          (( ${#IMAGES[@]} == 1 )) || { echo "FATAL: expected 1 image" >&2; exit 1; }
+          (( ${#MANIFESTS[@]} == 1 )) || { echo "FATAL: expected 1 manifest" >&2; exit 1; }
+
+          STAGE="$GITHUB_WORKSPACE/release-stage"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE"
+          cp "${IMAGES[0]}" "${MANIFESTS[0]}" "$STAGE/"
+          cp .config "$STAGE/build.config"
 
           {
             echo "Build Date (CST): $(TZ='Asia/Shanghai' date '+%Y-%m-%d %H:%M:%S %Z')"
+            echo "Runner Image: ${ImageOS:-unknown} ${ImageVersion:-unknown}"
             echo "Upstream Repo: $REPO_URL"
             echo "Upstream Commit: $(git rev-parse HEAD)"
             echo "Upstream Subject: $(git log -1 --pretty=%s)"
             echo "Config Repo Commit: $GITHUB_SHA"
             echo "Feeds:"
             for d in feeds/*; do
-              [ -d "$d/.git" ] && echo "  $d: $(git -C "$d" rev-parse HEAD)"
+              [ -d "$d/.git" ] && echo "  $d: $(git -C "$d" rev-parse HEAD) ($(git -C "$d" remote get-url origin 2>/dev/null || echo unknown))"
             done
-          } > "$OUT_DIR/BUILD_INFO.txt"
-          cp .config "$OUT_DIR/build.config"
-          cat "$OUT_DIR/BUILD_INFO.txt"
+          } > "$STAGE/BUILD_INFO.txt"
 
-          STAGE="$GITHUB_WORKSPACE/release-stage"
-          mkdir -p "$STAGE"
-          cp "$OUT_DIR"/*-qihoo_360t7-squashfs-sysupgrade.bin \
-             "$OUT_DIR"/*-qihoo_360t7.manifest \
-             "$OUT_DIR/SHA256SUMS" \
-             "$OUT_DIR/BUILD_INFO.txt" \
-             "$OUT_DIR/build.config" \
-             "$STAGE/"
+          (
+            cd "$STAGE"
+            sha256sum \
+              "$(basename "${IMAGES[0]}")" \
+              "$(basename "${MANIFESTS[0]}")" \
+              "BUILD_INFO.txt" \
+              "build.config" > SHA256SUMS
+            sha256sum -c SHA256SUMS
+          )
+          cat "$STAGE/BUILD_INFO.txt"
           ls -lh "$STAGE"
 
       - name: Upload firmware artifact
         uses: actions/upload-artifact@v4
         with:
-          name: cwrt-360t7-minimal-${{ env.BUILD_DATE }}-${{ github.run_number }}
+          name: ${{ steps.meta.outputs.artifact_name }}
           path: release-stage/*
           retention-days: 30
 
-      - name: Publish GitHub Release (optional)
-        if: ${{ inputs.create_release == true }}
+  release:
+    needs: build
+    if: ${{ inputs.create_release == true }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download verified artifact from build job
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.build.outputs.artifact_name }}
+          path: release-stage
+
+      - name: Re-verify SHA256SUMS before publishing
+        working-directory: release-stage
+        run: |
+          ls -lh
+          sha256sum -c SHA256SUMS
+
+      - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
-          tag_name: cwrt-360t7-${{ env.BUILD_DATE }}-${{ github.run_number }}
-          name: CWRT 360T7 Minimal (${{ env.BUILD_DATE }})
+          tag_name: ${{ needs.build.outputs.release_tag }}
+          name: CWRT 360T7 Minimal (${{ needs.build.outputs.build_date }})
           body: |
             Minimal hardened ImmortalWrt 24.10 (Linux 6.6) for Qihoo 360 T7 (hanwckf 108M NMBM U-Boot).
             - Default LAN IP: `${{ inputs.lan_ip || '192.168.10.1' }}`
-            - Default Wi-Fi: disabled until configured
-            - Includes `kmod-nft-connlimit`, `wireguard-tools`, `luci-proto-wireguard`, `ddns-scripts-cloudflare`, `luci-app-ddns`
-            - Excludes `passwall`, `sing-box`, `ddns-go`, `ttyd`, `vlmcsd`, `turboacc-mtk`, `mtwifi-wapp`
-            - Verify integrity with `SHA256SUMS` before flashing.
+            - Default Wi-Fi: disabled (`wifi-device` & `wifi-iface`) until configured
+            - Includes `kmod-nft-connlimit`, `wireguard-tools`, `luci-proto-wireguard`, `ddns-scripts-cloudflare`, `luci-app-ddns`, `wifi-scripts`, `wireless-tools`, `luci-lib-nixio`
+            - Excludes `passwall`, `sing-box`, `ddns-go`, `ttyd`, `vlmcsd`, `turboacc-mtk`, `fullcone`, `mtwifi-wapp`
+            - Verify integrity with `SHA256SUMS` and review `BUILD_INFO.txt` before flashing.
           files: release-stage/*

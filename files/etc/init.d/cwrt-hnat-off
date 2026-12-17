@@ -1,13 +1,43 @@
 #!/bin/sh /etc/rc.common
-# Disable MTK HWNAT netfilter hook at boot so fw4 DNAT/MASQUERADE and
-# per-IP nftables rate/connlimit rules are never bypassed by hardware PPE.
-# kmod-mediatek_hnat remains loaded as a dependency of kmod-warp / kmod-mt_wifi.
+# Disable MTK HWNAT netfilter hook BEFORE firewall (19) and network (20) start,
+# so fw4 DNAT/MASQUERADE and per-IP nftables rate/connlimit rules are not bypassed
+# by hardware PPE. Fails loudly and logs to syslog if verification fails.
 
-START=90
-STOP=10
+START=18
+
+HOOK_NODE="/sys/kernel/debug/hnat/hook_toggle"
 
 start() {
-	if [ -w /sys/kernel/debug/hnat/hook_toggle ]; then
-		echo 0 > /sys/kernel/debug/hnat/hook_toggle
+	local i=0
+	local val=""
+
+	if [ ! -d /sys/kernel/debug/hnat ]; then
+		if ! grep -qs ' /sys/kernel/debug debugfs ' /proc/mounts; then
+			mount -t debugfs none /sys/kernel/debug 2>/dev/null || true
+		fi
 	fi
+
+	while [ "$i" -lt 10 ] && [ ! -w "$HOOK_NODE" ]; do
+		sleep 1
+		i=$((i + 1))
+	done
+
+	if [ ! -w "$HOOK_NODE" ]; then
+		logger -t cwrt-hnat-off -p daemon.err "ERROR: $HOOK_NODE missing or not writable; HWNAT state unverified!"
+		return 1
+	fi
+
+	if ! echo 0 > "$HOOK_NODE"; then
+		logger -t cwrt-hnat-off -p daemon.err "ERROR: failed writing 0 to $HOOK_NODE"
+		return 1
+	fi
+
+	val="$(cat "$HOOK_NODE" 2>/dev/null | tr -dc '0-9')"
+	if [ "$val" != "0" ]; then
+		logger -t cwrt-hnat-off -p daemon.err "ERROR: $HOOK_NODE readback expected 0, got '${val}'"
+		return 1
+	fi
+
+	logger -t cwrt-hnat-off -p daemon.notice "MTK HWNAT hook disabled and verified (hook_toggle=0)."
+	return 0
 }
