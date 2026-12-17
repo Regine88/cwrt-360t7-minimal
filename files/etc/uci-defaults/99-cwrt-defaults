@@ -1,0 +1,26 @@
+#!/bin/sh
+# First-boot non-secret defaults for CWRT (360 T7 minimal build).
+# Contains NO credentials, keys, tokens, or personal identifiers.
+
+uci -q batch <<-EOF
+	set system.@system[0].hostname='CWRT'
+	set system.@system[0].timezone='CST-8'
+	set system.@system[0].zonename='Asia/Shanghai'
+
+	delete system.ntp.server
+	add_list system.ntp.server='ntp.tencent.com'
+	add_list system.ntp.server='ntp1.aliyun.com'
+	add_list system.ntp.server='ntp.ntsc.ac.cn'
+	add_list system.ntp.server='cn.ntp.org.cn'
+
+	set luci.main.lang='zh_cn'
+	commit system
+	commit luci
+EOF
+
+if [ -x /etc/init.d/cwrt-hnat-off ]; then
+	/etc/init.d/cwrt-hnat-off enable
+	/etc/init.d/cwrt-hnat-off start
+fi
+
+exit 0

@@ -1,0 +1,173 @@
+name: Build CWRT 360T7 Minimal (24.10-6.6)
+
+on:
+  workflow_dispatch:
+    inputs:
+      lan_ip:
+        description: "Default LAN IPv4 address"
+        required: false
+        default: "192.168.10.1"
+        type: string
+      upstream_ref:
+        description: "padavanonly/immortalwrt-mt798x-6.6 branch or commit SHA"
+        required: false
+        default: "openwrt-24.10-6.6"
+        type: string
+      create_release:
+        description: "Also publish artifacts to a GitHub Release (requires Actions write permission)"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+env:
+  REPO_URL: https://github.com/padavanonly/immortalwrt-mt798x-6.6.git
+  TZ: Asia/Shanghai
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+
+    steps:
+      - name: Checkout build repository
+        uses: actions/checkout@v4
+
+      - name: Prepare runner disk space and install OpenWrt 24.10 dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
+          sudo docker image prune --all --force || true
+          sudo -E apt-get -qq update
+          sudo -E apt-get -qq install -y \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison \
+            build-essential bzip2 ccache clang cmake cpio curl device-tree-compiler \
+            ecj fastjar file flex gawk gettext git gperf haveged help2man intltool \
+            libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev \
+            libncurses-dev libpython3-dev libreadline-dev libssl-dev libtool \
+            libyaml-dev lld llvm mkisofs ninja-build patch pkg-config python3 \
+            python3-dev python3-pip python3-ply python3-pyelftools python3-setuptools \
+            re2c rsync scons squashfs-tools subversion swig texinfo time unzip \
+            wget xsltproc xxd xz-utils zlib1g-dev zstd
+          sudo -E apt-get -qq autoremove --purge
+          sudo -E apt-get -qq clean
+          sudo timedatectl set-timezone "$TZ"
+          sudo mkdir -p /workdir
+          sudo chown "$USER:$GROUPS" /workdir
+          df -hT /workdir
+
+      - name: Clone upstream source (padavanonly/immortalwrt-mt798x-6.6)
+        working-directory: /workdir
+        env:
+          UPSTREAM_REF: ${{ inputs.upstream_ref || 'openwrt-24.10-6.6' }}
+        run: |
+          if [[ "$UPSTREAM_REF" =~ ^[0-9a-f]{7,40}$ ]]; then
+            git init openwrt
+            cd openwrt
+            git remote add origin "$REPO_URL"
+            git fetch --depth 1 origin "$UPSTREAM_REF"
+            git checkout FETCH_HEAD
+          else
+            git clone --depth 1 --branch "$UPSTREAM_REF" "$REPO_URL" openwrt
+          fi
+          ln -sfn /workdir/openwrt "$GITHUB_WORKSPACE/openwrt"
+          git -C /workdir/openwrt log -1 --oneline
+
+      - name: Update and install official feeds (no third-party proxy/golang feeds)
+        working-directory: /workdir/openwrt
+        run: |
+          cat feeds.conf.default
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Apply CWRT customization and seed config
+        working-directory: /workdir/openwrt
+        env:
+          LAN_IP: ${{ inputs.lan_ip || '192.168.10.1' }}
+        run: |
+          BUILD_DATE="$(TZ='Asia/Shanghai' date +'%Y%m%d')"
+          echo "BUILD_DATE=$BUILD_DATE" >> "$GITHUB_ENV"
+          bash "$GITHUB_WORKSPACE/scripts/customize.sh"
+
+          rm -rf files
+          cp -a "$GITHUB_WORKSPACE/files" ./files
+          chmod 755 files/etc/init.d/cwrt-hnat-off files/etc/uci-defaults/99-cwrt-defaults
+
+          cp "$GITHUB_WORKSPACE/config/360t7-minimal.config" .config
+          make defconfig
+
+      - name: Pre-compile .config verification gate
+        working-directory: /workdir/openwrt
+        run: |
+          bash "$GITHUB_WORKSPACE/scripts/verify-config.sh" .config
+
+      - name: Download source tarballs
+        working-directory: /workdir/openwrt
+        run: |
+          make download -j8
+          find dl -size -1024c -exec ls -l {} \;
+          find dl -size -1024c -exec rm -f {} \;
+
+      - name: Compile minimal 360T7 firmware
+        working-directory: /workdir/openwrt
+        run: |
+          echo "Building with $(nproc) threads..."
+          make -j"$(nproc)" || make -j1 V=s
+
+      - name: Verify compiled artifact, DTB, manifest, and generate SHA256SUMS
+        working-directory: /workdir/openwrt
+        run: |
+          OUT_DIR="$PWD/bin/targets/mediatek/filogic"
+          rm -rf "$OUT_DIR/packages"
+          bash "$GITHUB_WORKSPACE/scripts/verify-artifact.sh" "$OUT_DIR"
+
+          {
+            echo "Build Date (CST): $(TZ='Asia/Shanghai' date '+%Y-%m-%d %H:%M:%S %Z')"
+            echo "Upstream Repo: $REPO_URL"
+            echo "Upstream Commit: $(git rev-parse HEAD)"
+            echo "Upstream Subject: $(git log -1 --pretty=%s)"
+            echo "Config Repo Commit: $GITHUB_SHA"
+            echo "Feeds:"
+            for d in feeds/*; do
+              [ -d "$d/.git" ] && echo "  $d: $(git -C "$d" rev-parse HEAD)"
+            done
+          } > "$OUT_DIR/BUILD_INFO.txt"
+          cp .config "$OUT_DIR/build.config"
+          cat "$OUT_DIR/BUILD_INFO.txt"
+
+          STAGE="$GITHUB_WORKSPACE/release-stage"
+          mkdir -p "$STAGE"
+          cp "$OUT_DIR"/*-qihoo_360t7-squashfs-sysupgrade.bin \
+             "$OUT_DIR"/*-qihoo_360t7.manifest \
+             "$OUT_DIR/SHA256SUMS" \
+             "$OUT_DIR/BUILD_INFO.txt" \
+             "$OUT_DIR/build.config" \
+             "$STAGE/"
+          ls -lh "$STAGE"
+
+      - name: Upload firmware artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cwrt-360t7-minimal-${{ env.BUILD_DATE }}-${{ github.run_number }}
+          path: release-stage/*
+          retention-days: 30
+
+      - name: Publish GitHub Release (optional)
+        if: ${{ inputs.create_release == true }}
+        uses: softprops/action-gh-release@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: cwrt-360t7-${{ env.BUILD_DATE }}-${{ github.run_number }}
+          name: CWRT 360T7 Minimal (${{ env.BUILD_DATE }})
+          body: |
+            Minimal hardened ImmortalWrt 24.10 (Linux 6.6) for Qihoo 360 T7 (hanwckf 108M NMBM U-Boot).
+            - Default LAN IP: `${{ inputs.lan_ip || '192.168.10.1' }}`
+            - Default Wi-Fi: disabled until configured
+            - Includes `kmod-nft-connlimit`, `wireguard-tools`, `luci-proto-wireguard`, `ddns-scripts-cloudflare`, `luci-app-ddns`
+            - Excludes `passwall`, `sing-box`, `ddns-go`, `ttyd`, `vlmcsd`, `turboacc-mtk`, `mtwifi-wapp`
+            - Verify integrity with `SHA256SUMS` before flashing.
+          files: release-stage/*

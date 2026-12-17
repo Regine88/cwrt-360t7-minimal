@@ -1,0 +1,13 @@
+#!/bin/sh /etc/rc.common
+# Disable MTK HWNAT netfilter hook at boot so fw4 DNAT/MASQUERADE and
+# per-IP nftables rate/connlimit rules are never bypassed by hardware PPE.
+# kmod-mediatek_hnat remains loaded as a dependency of kmod-warp / kmod-mt_wifi.
+
+START=90
+STOP=10
+
+start() {
+	if [ -w /sys/kernel/debug/hnat/hook_toggle ]; then
+		echo 0 > /sys/kernel/debug/hnat/hook_toggle
+	fi
+}
