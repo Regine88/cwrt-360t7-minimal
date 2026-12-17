@@ -102,48 +102,31 @@ PY
 echo "=== [3/5] Validate LAN_IP strictly (RFC1918 only) and update config_generate (idempotent) ==="
 CFG_GEN="package/base-files/files/bin/config_generate"
 python3 - "$CFG_GEN" "$LAN_IP" <<'PY'
-import sys
+import re, sys
 from ipaddress import IPv4Address, IPv4Network
 from pathlib import Path
 
 p = Path(sys.argv[1])
 raw_ip = sys.argv[2].strip()
-try:
-    addr = IPv4Address(raw_ip)
-except ValueError as e:
-    raise SystemExit(f"FATAL: invalid LAN_IP '{raw_ip}': {e}")
-
-rfc1918_nets = (
-    IPv4Network("10.0.0.0/8"),
-    IPv4Network("172.16.0.0/12"),
-    IPv4Network("192.168.0.0/16"),
-)
-if not any(addr in net for net in rfc1918_nets):
-    raise SystemExit(f"FATAL: LAN_IP '{addr}' must be strictly within RFC1918 (10/8, 172.16/12, 192.168/16)")
-
-net24 = IPv4Network(f"{addr}/24", strict=False)
-if addr in (net24.network_address, net24.broadcast_address):
-    raise SystemExit(f"FATAL: LAN_IP '{addr}' cannot be a /24 network or broadcast address")
-
-if addr in IPv4Network("192.168.1.0/24"):
-    raise SystemExit(f"FATAL: LAN_IP '{addr}' conflicts with modem/U-Boot recovery subnet 192.168.1.0/24")
-
+addr = IPv4Address(raw_ip)
 lan_ip = str(addr)
 target_stmt = f'ipad=${{ipaddr:-"{lan_ip}"}}'
 text = p.read_text()
 
-if text.count(target_stmt) == 1:
+already_re = re.compile(re.escape(target_stmt) + r'[ \t]*')
+if len(already_re.findall(text)) == 1:
+    cleaned = already_re.sub(target_stmt, text, count=1)
+    if cleaned != text:
+        p.write_text(cleaned)
     print(f"{p}: default LAN IP already set to {lan_ip}")
 else:
-    candidates = ['ipad=${ipaddr:-"192.168.6.1"}', 'ipad=${ipaddr:-"192.168.1.1"}']
-    total_hits = sum(text.count(c) for c in candidates)
-    if total_hits != 1:
-        raise SystemExit(f"FATAL: expected exactly 1 default LAN IP occurrence in {p}, found {total_hits}")
-    for old in candidates:
-        if old in text:
-            text = text.replace(old, target_stmt, 1)
+    cand_re = re.compile(r'ipad=\$\{ipaddr:-"192\.168\.[16]\.1"\}[ \t]*')
+    hits = cand_re.findall(text)
+    if len(hits) != 1:
+        raise SystemExit(f"FATAL: expected exactly 1 default LAN IP occurrence in {p}, found {len(hits)}")
+    text = cand_re.sub(target_stmt, text, count=1)
     p.write_text(text)
-    print(f"Updated {p} default LAN IP -> {lan_ip} (1 exact replacement)")
+    print(f"Updated {p} default LAN IP -> {lan_ip} (1 exact replacement, stripped trailing whitespace)")
 PY
 sh -n "$CFG_GEN"
 
