@@ -64,9 +64,10 @@
 1. **DSA 端口与防火墙区域归属（关键）**：
    - 24.10-6.6 改为 DSA 架构，LAN 桥接 `br-lan`（成员 `lan1` `lan2` `lan3`），光猫所在物理 WAN 口为 **`wan`**（无 `eth1`）。
    - 恢复 `network.unicom`（`proto='pppoe'`，`device='wan'`，`ipv6='auto'`）、`network.wan`（仅用于访问光猫管理网：`proto='dhcp'`，`device='wan'`，`defaultroute='0'`，`peerdns='0'`）与 `network.wan6`（`peerdns='0'`）。
-   - **务必确认 `wan` 防火墙区域包含 `unicom`（以及 `unicom_6` 如适用）**：
+   - **务必确认 `wan` 防火墙区域包含 `unicom`（以及 `unicom_6` 如适用）**（先查 `wan` 区域的实际索引，勿硬编码下标）：
      ```sh
-     uci add_list firewall.@zone[1].network='unicom'
+     WAN_ZONE="$(uci show firewall | sed -n "s/^firewall\.\([^.]*\)\.name='wan'$/\1/p" | head -n 1)"
+     [ -n "$WAN_ZONE" ] && uci add_list "firewall.${WAN_ZONE}.network=unicom" && uci commit firewall
      ```
      恢复后执行 `ubus call network.interface dump`、`ip -4 route`、`ip -6 route`、`fw4 print` 确认拨号、默认路由与区域归属一致。
 2. **静态 DHCP 租约与双网卡路由核验**：
@@ -145,7 +146,7 @@
 | WAN TCP `8443` → `/health`、`/` | 返回 HTTP 200，TLS 证书有效，非白名单路径 404 |
 | 内网回环访问公网 IP:`8443` | HTTP 200，且 `fw4` reflection DNAT/SNAT 计数增长 |
 | `minewex_syn_rate` / `minewex_srcnat_return` | 集合记录真实外网源 IP，`Minewex-Return` 计数增长 |
-| 超限突发 / 并发测试（受控自测） | `Minewex-RateLimit` / `Minewex-ConnLimit` drop 计数增长 |
+| 超限突发 / 并发测试与 GlobalCap（受控自测） | `Minewex-RateLimit` / `Minewex-ConnLimit` drop 计数增长；集合满载或高频突发时 `Minewex-GlobalCap` 生效 |
 | WAN TCP `22`、`80`、`443`、`18443`、DNS `53` | **全部拒绝 / 超时**，不对外暴露管理口与递归 DNS |
-| WAN UDP `51820`（授权与非授权 peer） | 授权 peer 握手成功且流量计数增长；非授权 peer 无响应；受限网段不可越权访问 |
+| WAN UDP `51820` 与 `wg0` 边界测试 | 授权 peer 握手成功且流量计数增长；非授权 peer 无响应；`wg0` 直连内网受控，访问公网 `8443` 不绕过预期策略 |
 | 冷启动与 PPPoE 重连复测 | 重启后 `hook_toggle=0`、无开放 Wi-Fi、DDNS 正常、规则与回包继续命中 |

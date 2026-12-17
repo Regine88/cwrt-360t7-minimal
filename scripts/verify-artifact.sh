@@ -1,14 +1,25 @@
 #!/usr/bin/env bash
 # Post-build artifact verification gate:
 # - Ensures exactly one sysupgrade.bin and one matching manifest
-# - Validates ustar tar structure, CONTROL, SquashFS rootfs, and fwtool metadata
+# - Validates ustar tar structure, CONTROL, SquashFS rootfs, and fwtool trailer/metadata
 # - Validates FIT default config, kernel/fdt hashes, and complete 108M NMBM DTB partition table
-# - Inspects rootfs files via unsquashfs (when installed) for Wi-Fi runtime & hardening checks
-# - Validates exact package names in manifest (required & forbidden)
+# - Inspects rootfs files via unsquashfs for Wi-Fi runtime (incl. Lua modules & DATs) & hardening
+# - Validates exact package names in manifest (with constrained ABI match for libustream-openssl)
 set -euo pipefail
 shopt -s nullglob
 
-BIN_DIR="${1:?Usage: verify-artifact.sh <bin/targets/mediatek/filogic>}"
+REQUIRE_TOOLS=0
+BIN_DIR=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --require-tools) REQUIRE_TOOLS=1 ;;
+    -*) echo "Unknown option: $1" >&2; exit 2 ;;
+    *) BIN_DIR="$1" ;;
+  esac
+  shift
+done
+
+[ -n "$BIN_DIR" ] || { echo "Usage: verify-artifact.sh [--require-tools] <bin/targets/mediatek/filogic>" >&2; exit 2; }
 cd "$BIN_DIR"
 
 IMAGES=( *-qihoo_360t7-squashfs-sysupgrade.bin )
@@ -33,17 +44,37 @@ if [[ "$FW_PREFIX" != "$MAN_PREFIX" ]]; then
 fi
 echo "Verified single matching artifact pair: $FW_FILE + $MANIFEST_FILE"
 
-echo "=== [1/4] Verify tar structure, CONTROL, SquashFS magic, fwtool metadata, FIT hashes & full DTB ==="
-python3 - "$FW_FILE" <<'PY'
+TMP_WORK="$(mktemp -d)"
+trap 'rm -rf "$TMP_WORK"' EXIT
+
+echo "=== [1/4] Verify fwtool metadata, tar structure, CONTROL, SquashFS magic, FIT hashes & full DTB ==="
+FWTOOL_BIN="${FWTOOL:-}"
+if [ -z "$FWTOOL_BIN" ] && command -v fwtool >/dev/null 2>&1; then
+  FWTOOL_BIN="$(command -v fwtool)"
+fi
+
+META_JSON_FILE=""
+if [ -n "$FWTOOL_BIN" ] && [ -x "$FWTOOL_BIN" ]; then
+  META_JSON_FILE="$TMP_WORK/fwtool-meta.json"
+  "$FWTOOL_BIN" -i "$META_JSON_FILE" "$FW_FILE"
+  echo "Extracted & CRC-verified metadata using real fwtool: $FWTOOL_BIN"
+elif [ "$REQUIRE_TOOLS" -eq 1 ]; then
+  echo "FATAL: --require-tools set but fwtool binary not found (set FWTOOL=...)" >&2
+  exit 1
+else
+  echo "fwtool binary not installed locally; falling back to strict FWx0 trailer-chain validation."
+fi
+
+python3 - "$FW_FILE" "$META_JSON_FILE" <<'PY'
 import hashlib
 import json
-import re
 import struct
 import sys
 import tarfile
 import zlib
 
 fw_path = sys.argv[1]
+meta_json_path = sys.argv[2]
 
 with open(fw_path, "rb") as f:
     raw = f.read()
@@ -51,21 +82,32 @@ with open(fw_path, "rb") as f:
 if len(raw) < 1024 or raw[257:262] != b"ustar":
     raise SystemExit(f"FATAL: invalid ustar tar magic at offset 257: {raw[257:262]!r}")
 
-# Check OpenWrt fwtool trailing JSON metadata
-tail = raw[-8192:]
-meta_objs = []
-for m in re.finditer(rb'\{[^\x00]{20,1024}\}', tail):
-    try:
-        obj = json.loads(m.group(0).decode("utf-8"))
-        if "supported_devices" in obj:
-            meta_objs.append(obj)
-    except Exception:
-        pass
-if not meta_objs:
-    raise SystemExit("FATAL: OpenWrt fwtool metadata with supported_devices not found")
-meta = meta_objs[-1]
+# Validate OpenWrt fwtool metadata: prefer real fwtool output, plus strict FWx0 trailer chain walk
+if meta_json_path:
+    with open(meta_json_path, "r", encoding="utf-8") as mf:
+        meta = json.load(mf)
+else:
+    pos = len(raw)
+    meta = None
+    for _ in range(8):
+        if pos < 16:
+            break
+        tr = raw[pos - 16:pos]
+        magic, _crc, ttype, size = struct.unpack(">4sIB3xI", tr)
+        if magic != b"FWx0":
+            break
+        if size < 24 or size > pos:
+            raise SystemExit(f"FATAL: malformed FWx0 trailer size={size} at pos={pos}")
+        payload = raw[pos - size + 8:pos - 16]  # skip 8-byte fwimage_header
+        if ttype == 1:  # FWIMAGE_INFO
+            meta = json.loads(payload.rstrip(b"\x00").decode("utf-8", "strict"))
+            break
+        pos -= size
+    if meta is None:
+        raise SystemExit("FATAL: valid FWx0 FWIMAGE_INFO metadata trailer not found")
+
 if "qihoo,360t7" not in meta.get("supported_devices", []):
-    raise SystemExit(f"FATAL: qihoo,360t7 missing in metadata supported_devices: {meta}")
+    raise SystemExit(f"FATAL: qihoo,360t7 missing in fwtool metadata supported_devices: {meta}")
 print("fwtool metadata verified:", meta.get("supported_devices"), meta.get("version"))
 
 # Single-pass strict tar validation
@@ -102,7 +144,7 @@ with tarfile.open(fw_path, "r:") as tf:
 def parse_fdt(data: bytes) -> dict:
     if len(data) < 40:
         raise SystemExit("FATAL: FDT truncated (<40 bytes)")
-    magic, totalsize, off_struct, off_strings, off_rsv, version, last_comp, boot_cpu, size_strings, size_struct = struct.unpack_from(">10I", data, 0)
+    magic, totalsize, off_struct, off_strings, _off_rsv, _version, _last_comp, _boot_cpu, size_strings, size_struct = struct.unpack_from(">10I", data, 0)
     if magic != 0xd00dfeed:
         raise SystemExit(f"FATAL: bad FDT magic {hex(magic)}")
     if totalsize < 40 or totalsize > len(data):
@@ -247,7 +289,6 @@ actual_parts.sort(key=lambda x: x[1])
 if actual_parts != expected_parts:
     raise SystemExit(f"FATAL: DTB partition table mismatch!\nExpected: {expected_parts}\nActual:   {actual_parts}")
 
-# Explicit non-overlap check
 for i in range(len(actual_parts) - 1):
     if actual_parts[i][1] + actual_parts[i][2] > actual_parts[i + 1][1]:
         raise SystemExit(f"FATAL: overlapping partitions {actual_parts[i]} and {actual_parts[i+1]}")
@@ -255,54 +296,59 @@ for i in range(len(actual_parts) - 1):
 print("Full DTB partition table & NMBM parameters verified OK (8 partitions, 108M ubi).")
 PY
 
-echo "=== [2/4] Optional dumpimage check ==="
+echo "=== [2/4] dumpimage check ==="
 if command -v dumpimage >/dev/null 2>&1; then
-  TMP_K="$(mktemp)"
-  tar -xOf "$FW_FILE" "sysupgrade-qihoo_360t7/kernel" > "$TMP_K"
-  dumpimage -l "$TMP_K" | head -n 35
-  rm -f "$TMP_K"
+  tar -xOf "$FW_FILE" "sysupgrade-qihoo_360t7/kernel" > "$TMP_WORK/kernel.fit"
+  dumpimage -l "$TMP_WORK/kernel.fit" | head -n 35
+elif [ "$REQUIRE_TOOLS" -eq 1 ]; then
+  echo "FATAL: --require-tools set but dumpimage not found" >&2
+  exit 1
 else
   echo "dumpimage not installed locally; skipped (covered by Python FIT parser)."
 fi
 
 echo "=== [3/4] Inspect compiled SquashFS rootfs runtime files ==="
 if command -v unsquashfs >/dev/null 2>&1; then
-  TMP_DIR="$(mktemp -d)"
-  trap 'rm -rf "$TMP_DIR"' EXIT
-  tar -xOf "$FW_FILE" "sysupgrade-qihoo_360t7/root" > "$TMP_DIR/root.sqsh"
-  unsquashfs -lc "$TMP_DIR/root.sqsh" > "$TMP_DIR/filelist.txt"
+  tar -xOf "$FW_FILE" "sysupgrade-qihoo_360t7/root" > "$TMP_WORK/root.sqsh"
+  unsquashfs -lc "$TMP_WORK/root.sqsh" > "$TMP_WORK/filelist.txt"
   for req_file in \
     "squashfs-root/sbin/wifi" \
     "squashfs-root/sbin/mtwifi_cfg" \
     "squashfs-root/sbin/l1util" \
     "squashfs-root/lib/wifi/mtwifi.sh" \
     "squashfs-root/lib/netifd/wireless/mtwifi.sh" \
+    "squashfs-root/etc/hotplug.d/net/10-mtwifi-detect" \
+    "squashfs-root/etc/wireless/l1profile.dat" \
     "squashfs-root/usr/bin/lua" \
     "squashfs-root/etc/init.d/cwrt-hnat-off" \
     "squashfs-root/etc/uci-defaults/99-cwrt-defaults" \
     "squashfs-root/lib/firmware/WIFI_RAM_CODE_MT7981.bin" \
     "squashfs-root/lib/firmware/7981_WACPU_RAM_CODE_release.bin" \
     "squashfs-root/lib/firmware/mt7981_patch_e1_hdr.bin"; do
-    grep -Fxq "$req_file" "$TMP_DIR/filelist.txt" \
+    grep -Fxq "$req_file" "$TMP_WORK/filelist.txt" \
       || { echo "FATAL: missing critical rootfs file: $req_file" >&2; exit 1; }
   done
-  grep -Eq '/iwpriv$' "$TMP_DIR/filelist.txt" \
-    || { echo "FATAL: iwpriv binary missing from rootfs" >&2; exit 1; }
+  for req_pat in '/iwpriv$' '/nixio\.so$' '/cjson\.so$' '^squashfs-root/etc/wireless/mediatek/.*\.dat$'; do
+    grep -Eq "$req_pat" "$TMP_WORK/filelist.txt" \
+      || { echo "FATAL: missing runtime file matching '$req_pat' in rootfs" >&2; exit 1; }
+  done
   for bad_file in 'libssl\.so\.1\.1' 'libcrypto\.so\.1\.1' '/ttyd$' '/vlmcsd$' '/ddns-go$' '/sing-box$'; do
-    if grep -Eq "$bad_file" "$TMP_DIR/filelist.txt"; then
+    if grep -Eq "$bad_file" "$TMP_WORK/filelist.txt"; then
       echo "FATAL: forbidden binary/library matched '$bad_file' in rootfs!" >&2
       exit 1
     fi
   done
-  # Verify patched mtwifi.sh inside rootfs actually disables default Wi-Fi
-  unsquashfs -d "$TMP_DIR/ext" "$TMP_DIR/root.sqsh" lib/wifi/mtwifi.sh >/dev/null
-  grep -Fq 'set wireless.${dev}.disabled=1' "$TMP_DIR/ext/lib/wifi/mtwifi.sh" \
+  unsquashfs -no-progress -d "$TMP_WORK/ext" "$TMP_WORK/root.sqsh" lib/wifi/mtwifi.sh >/dev/null
+  grep -Fq 'set wireless.${dev}.disabled=1' "$TMP_WORK/ext/lib/wifi/mtwifi.sh" \
     || { echo "FATAL: wifi-device disabled=1 missing in compiled rootfs mtwifi.sh" >&2; exit 1; }
-  grep -Fq 'set wireless.default_${dev}.disabled=1' "$TMP_DIR/ext/lib/wifi/mtwifi.sh" \
+  grep -Fq 'set wireless.default_${dev}.disabled=1' "$TMP_WORK/ext/lib/wifi/mtwifi.sh" \
     || { echo "FATAL: wifi-iface disabled=1 missing in compiled rootfs mtwifi.sh" >&2; exit 1; }
-  echo "SquashFS rootfs inspection passed (runtime tools, MT7981 firmware, cwrt-hnat-off, disabled Wi-Fi)."
+  echo "SquashFS rootfs inspection passed (Wi-Fi tools, Lua modules, DATs, MT7981 firmware, cwrt-hnat-off, disabled AP)."
+elif [ "$REQUIRE_TOOLS" -eq 1 ]; then
+  echo "FATAL: --require-tools set but unsquashfs not found" >&2
+  exit 1
 else
-  echo "unsquashfs not installed locally; rootfs inspection will execute on GitHub Actions runner."
+  echo "unsquashfs not installed locally; rootfs inspection skipped in standalone mode."
 fi
 
 echo "=== [4/4] Verify exact package names in manifest ==="
@@ -312,7 +358,7 @@ echo "Total packages in manifest: $PKG_COUNT"
 
 REQ_PKGS=(
   base-files dropbear dnsmasq odhcp6c odhcpd-ipv6only ppp ppp-mod-pppoe
-  curl ca-bundle libustream-openssl firewall4 nftables-json
+  curl ca-bundle firewall4 nftables-json
   kmod-nft-core kmod-nft-nat kmod-nft-fib kmod-nft-connlimit kmod-nf-conncount
   kmod-wireguard wireguard-tools luci-proto-wireguard
   ddns-scripts ddns-scripts-services ddns-scripts-cloudflare luci-app-ddns
@@ -325,6 +371,10 @@ for pkg in "${REQ_PKGS[@]}"; do
   printf '%s\n' "$PKG_NAMES" | grep -Fxq "$pkg" \
     || { echo "FATAL: required package '$pkg' missing in manifest" >&2; exit 1; }
 done
+
+# ABI-suffixed packages (e.g., libustream-openssl20201210)
+printf '%s\n' "$PKG_NAMES" | grep -Eq '^libustream-openssl([0-9]+)?$' \
+  || { echo "FATAL: required ABI package matching '^libustream-openssl([0-9]+)?$' missing in manifest" >&2; exit 1; }
 
 FORBIDDEN_REGEX='^(default-settings|default-settings-chn|.*passwall.*|sing-box|.*ddns-go.*|.*ttyd.*|.*vlmcsd.*|.*turboacc.*|.*fullcone.*|mtwifi-wapp|.*wrtbwmon.*|.*eqos-mtk.*|miniupnpd|luci-app-upnp|openssh-sftp-server|dnsmasq-full|dnsmasq-dhcpv6|wpad-basic-.*|automount|kmod-fs-btrfs|kmod-usb2|kmod-usb3)$'
 BAD_HITS="$(printf '%s\n' "$PKG_NAMES" | grep -Ei "$FORBIDDEN_REGEX" || true)"

@@ -23,6 +23,10 @@ on:
 permissions:
   contents: read
 
+defaults:
+  run:
+    shell: bash
+
 env:
   REPO_URL: https://github.com/padavanonly/immortalwrt-mt798x-6.6.git
   TZ: Asia/Shanghai
@@ -102,29 +106,37 @@ jobs:
       - name: Validate feeds allowlist, then update and install feeds
         working-directory: /workdir/openwrt
         run: |
+          set -euo pipefail
           python3 - <<'PY'
           from pathlib import Path
-          import re
 
           allowed_prefixes = (
               "https://github.com/immortalwrt/",
               "https://github.com/openwrt/",
           )
-          lines = [
-              ln.strip()
-              for ln in Path("feeds.conf.default").read_text().splitlines()
-              if ln.strip() and not ln.strip().startswith("#")
-          ]
-          if not lines:
-              raise SystemExit("FATAL: feeds.conf.default is empty")
-          for ln in lines:
-              parts = ln.split()
-              if len(parts) < 3 or parts[0] != "src-git":
-                  raise SystemExit(f"FATAL: unexpected feed entry: {ln}")
-              url = parts[2]
-              if not url.startswith(allowed_prefixes):
-                  raise SystemExit(f"FATAL: unapproved feed URL: {ln}")
-              print("Allowed feed:", ln)
+          checked_any = False
+          for fname in ("feeds.conf", "feeds.conf.default"):
+              fp = Path(fname)
+              if not fp.exists():
+                  continue
+              checked_any = True
+              lines = [
+                  ln.strip()
+                  for ln in fp.read_text().splitlines()
+                  if ln.strip() and not ln.strip().startswith("#")
+              ]
+              if not lines:
+                  raise SystemExit(f"FATAL: {fname} is empty")
+              for ln in lines:
+                  parts = ln.split()
+                  if len(parts) < 3 or parts[0] != "src-git":
+                      raise SystemExit(f"FATAL: unexpected feed entry in {fname}: {ln}")
+                  url = parts[2]
+                  if not url.startswith(allowed_prefixes):
+                      raise SystemExit(f"FATAL: unapproved feed URL in {fname}: {ln}")
+                  print(f"Allowed feed ({fname}):", ln)
+          if not checked_any:
+              raise SystemExit("FATAL: neither feeds.conf nor feeds.conf.default exists")
           PY
           ./scripts/feeds update -a
           ./scripts/feeds install -a
@@ -172,6 +184,7 @@ jobs:
       - name: Compile minimal 360T7 firmware
         working-directory: /workdir/openwrt
         run: |
+          set -euo pipefail
           echo "Building with $(nproc) threads..."
           if ! make -j"$(nproc)" 2>&1 | tee /tmp/build-parallel.log; then
             echo "Parallel build failed (tail of /tmp/build-parallel.log below); retrying single-threaded with V=s..."
@@ -182,9 +195,11 @@ jobs:
       - name: Verify compiled artifact, DTB, rootfs, manifest, and stage with SHA256SUMS
         working-directory: /workdir/openwrt
         run: |
+          set -euo pipefail
           shopt -s nullglob
           OUT_DIR="$PWD/bin/targets/mediatek/filogic"
-          bash "$GITHUB_WORKSPACE/scripts/verify-artifact.sh" "$OUT_DIR"
+          FWTOOL="$PWD/staging_dir/host/bin/fwtool" \
+            bash "$GITHUB_WORKSPACE/scripts/verify-artifact.sh" --require-tools "$OUT_DIR"
 
           IMAGES=( "$OUT_DIR"/*-qihoo_360t7-squashfs-sysupgrade.bin )
           MANIFESTS=( "$OUT_DIR"/*-qihoo_360t7.manifest )
